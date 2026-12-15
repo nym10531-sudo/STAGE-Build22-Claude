@@ -1,0 +1,87 @@
+# STAGE 0.7 – Bau auf Codemagic (kostenlos: 500 Mac-Minuten/Monat für private Konten).
+# Nimmt wie der GitHub-Workflow die höchste STAGE_0_7_Apple_b<N>_<sha16>.zip im Repository.
+workflows:
+  stage-ipa:
+    name: STAGE · iPhone und iPad (IPA)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: 16.4
+    scripts:
+      - name: Quelle prüfen und entpacken
+        script: |
+          python3 - <<'PYTHON'
+          import os, pathlib, hashlib, zipfile, re, json
+          repo = pathlib.Path(os.environ['CM_BUILD_DIR'])
+          archives = {}
+          for candidate in repo.glob('STAGE_0_7_Apple_b*.zip'):
+              match = re.fullmatch(r'STAGE_0_7_Apple_b([1-9][0-9]{0,2})_([0-9a-f]{16})[.]zip', candidate.name)
+              if not match: continue
+              version = int(match[1])
+              if version in archives: raise SystemExit('Ambiguous build number')
+              archives[version] = candidate, match[2]
+          if not archives: raise SystemExit('No device build sources')
+          build = max(archives)
+          archive, prefix = archives[build]
+          sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+          if not sha.startswith(prefix): raise SystemExit('Source hash mismatch')
+          print('STAGE 0.7.0 build', build, 'SHA256', sha, flush=True)
+          destination = pathlib.Path.home() / 'stage-project'
+          destination.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile(archive) as project:
+              if project.testzip() is not None: raise SystemExit('Corrupt source ZIP.')
+              for item in project.infolist():
+                  target = (destination / item.filename).resolve()
+                  if not target.is_relative_to(destination.resolve()) or (item.external_attr >> 16) & 0o170000 == 0o120000:
+                      raise SystemExit('Invalid source ZIP path.')
+              project.extractall(destination)
+          root = destination / 'StageKeyboard'
+          if not (root / 'StageKeyboard.xcodeproj/project.pbxproj').is_file(): raise SystemExit('Xcode project missing in the source ZIP.')
+          manifest = json.loads((root / 'Docs/QUELLDATEIEN_0_7_SHA256.json').read_text())
+          actual = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                    for p in root.rglob('*') if p.is_file() and p != root / 'Docs/QUELLDATEIEN_0_7_SHA256.json'}
+          if actual != manifest: raise SystemExit('Source manifest mismatch')
+          with open(os.environ['CM_ENV'], 'a') as f:
+              print('STAGE_ROOT=' + str(root), file=f)
+              print('STAGE_BUILD=' + str(build), file=f)
+          PYTHON
+      - name: Projekt und Xcode prüfen
+        script: |
+          cd "$STAGE_ROOT"
+          xcodebuild -version
+          python3 Scripts/validate_project.py
+      - name: App bauen (ohne Signatur)
+        script: |
+          cd "$STAGE_ROOT"
+          xcodebuild -quiet -project StageKeyboard.xcodeproj -scheme StageKeyboard -configuration Release -destination 'generic/platform=iOS' -archivePath "$HOME/StageKeyboard.xcarchive" CODE_SIGNING_ALLOWED=NO archive
+      - name: IPA packen
+        script: |
+          mkdir -p "$HOME/StageIPA/Payload" "$CM_BUILD_DIR/ergebnis"
+          ditto --norsrc --noextattr "$HOME/StageKeyboard.xcarchive/Products/Applications/StageKeyboard.app" "$HOME/StageIPA/Payload/StageKeyboard.app"
+          cd "$HOME/StageIPA"
+          python3 - <<'PY'
+          import pathlib, plistlib, os
+          folder = pathlib.Path('Payload/StageKeyboard.app')
+          app = plistlib.loads((folder / 'Info.plist').read_bytes())
+          assert app['CFBundleShortVersionString'] == '0.7.0' and app['CFBundleVersion'] == os.environ['STAGE_BUILD']
+          assert app['CFBundleIdentifier'] == 'com.example.StageKeyboard'
+          assert app['CFBundleSupportedPlatforms'] == ['iPhoneOS'] and app['UIDeviceFamily'] == [1, 2]
+          PY
+          xcrun lipo Payload/StageKeyboard.app/StageKeyboard -verify_arch arm64
+          ditto -c -k --norsrc --noextattr --keepParent Payload "$CM_BUILD_DIR/ergebnis/STAGE-0.7.0-Build${STAGE_BUILD}.ipa"
+          shasum -a 256 "$CM_BUILD_DIR/ergebnis/STAGE-0.7.0-Build${STAGE_BUILD}.ipa"
+      - name: Tests iPhone und iPad
+        script: |
+          cd "$STAGE_ROOT"
+          PHONE=$(xcrun simctl list devices available | grep -E '^\s+iPhone' | head -1 | grep -oE '[0-9A-F-]{36}')
+          IPAD=$(xcrun simctl list devices available | grep -E '^\s+iPad' | head -1 | grep -oE '[0-9A-F-]{36}')
+          echo "iPhone $PHONE  iPad $IPAD"
+          xcodebuild -quiet -project StageKeyboard.xcodeproj -scheme StageKeyboard -destination "platform=iOS Simulator,id=$PHONE" -derivedDataPath "$HOME/StageDerived" CODE_SIGNING_ALLOWED=NO build-for-testing
+          xcodebuild -project StageKeyboard.xcodeproj -scheme StageKeyboard -destination "platform=iOS Simulator,id=$PHONE" -parallel-testing-enabled NO -derivedDataPath "$HOME/StageDerived" CODE_SIGNING_ALLOWED=NO test-without-building
+          xcodebuild -project StageKeyboard.xcodeproj -scheme StageKeyboard -destination "platform=iOS Simulator,id=$IPAD" -parallel-testing-enabled NO -derivedDataPath "$HOME/StageDerived" CODE_SIGNING_ALLOWED=NO test-without-building
+      - name: Audio- und Format-Tests
+        script: |
+          cd "$STAGE_ROOT"
+          python3 Scripts/check_portable.py --reports "$CM_BUILD_DIR/ergebnis/StagePortable"
+    artifacts:
+      - ergebnis/*.ipa
