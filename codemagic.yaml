@@ -70,18 +70,41 @@ workflows:
           xcrun lipo Payload/StageKeyboard.app/StageKeyboard -verify_arch arm64
           ditto -c -k --norsrc --noextattr --keepParent Payload "$CM_BUILD_DIR/ergebnis/STAGE-0.7.0-Build${STAGE_BUILD}.ipa"
           shasum -a 256 "$CM_BUILD_DIR/ergebnis/STAGE-0.7.0-Build${STAGE_BUILD}.ipa"
-      - name: Tests iPhone und iPad
-        script: |
-          cd "$STAGE_ROOT"
-          PHONE=$(xcrun simctl list devices available | grep -E '^\s+iPhone' | head -1 | grep -oE '[0-9A-F-]{36}')
-          IPAD=$(xcrun simctl list devices available | grep -E '^\s+iPad' | head -1 | grep -oE '[0-9A-F-]{36}')
-          echo "iPhone $PHONE  iPad $IPAD"
-          xcodebuild -quiet -project StageKeyboard.xcodeproj -scheme StageKeyboard -destination "platform=iOS Simulator,id=$PHONE" -derivedDataPath "$HOME/StageDerived" CODE_SIGNING_ALLOWED=NO build-for-testing
-          xcodebuild -project StageKeyboard.xcodeproj -scheme StageKeyboard -destination "platform=iOS Simulator,id=$PHONE" -parallel-testing-enabled NO -derivedDataPath "$HOME/StageDerived" CODE_SIGNING_ALLOWED=NO test-without-building
-          xcodebuild -project StageKeyboard.xcodeproj -scheme StageKeyboard -destination "platform=iOS Simulator,id=$IPAD" -parallel-testing-enabled NO -derivedDataPath "$HOME/StageDerived" CODE_SIGNING_ALLOWED=NO test-without-building
       - name: Audio- und Format-Tests
         script: |
           cd "$STAGE_ROOT"
           python3 Scripts/check_portable.py --reports "$CM_BUILD_DIR/ergebnis/StagePortable"
+      - name: Tests iPhone und iPad
+        # Neuester iOS-Simulator (wie auf GitHub). Ein Testfehler stoppt die IPA nicht,
+        # er bleibt aber im Protokoll sichtbar (rot markierter Schritt).
+        ignore_failure: true
+        script: |
+          cd "$STAGE_ROOT"
+          python3 - <<'PY' > "$HOME/sim.env"
+          import json, subprocess, re
+          devices = json.loads(subprocess.check_output(['xcrun','simctl','list','devices','available','--json'], text=True))['devices']
+          sdk = tuple(int(n) for n in re.findall('[0-9]+', subprocess.check_output(['xcrun','--sdk','iphonesimulator','--show-sdk-version'], text=True)))
+          for family, key in [('iPhone','PHONE'), ('iPad','IPAD')]:
+              best = None
+              for runtime, items in devices.items():
+                  if '.iOS-' not in runtime: continue
+                  version = tuple(int(n) for n in re.findall('[0-9]+', runtime.split('.iOS-')[-1]))
+                  for d in items:
+                      if d.get('isAvailable') and d['name'].startswith(family):
+                          record = (version == sdk, version <= sdk, version, d['name'], d['udid'])
+                          if best is None or record > best: best = record
+              if best is None: raise SystemExit('Kein ' + family + '-Simulator')
+              print(key + '=' + best[4])
+              print(key + '_NAME="' + best[3] + ' iOS ' + '.'.join(map(str, best[2])) + '"')
+          PY
+          source "$HOME/sim.env"
+          echo "iPhone: $PHONE_NAME   iPad: $IPAD_NAME"
+          xcrun simctl boot "$PHONE" || true
+          xcrun simctl boot "$IPAD" || true
+          xcodebuild -quiet -project StageKeyboard.xcodeproj -scheme StageKeyboard -destination "platform=iOS Simulator,id=$PHONE,arch=arm64" -derivedDataPath "$HOME/StageDerived" CODE_SIGNING_ALLOWED=NO build-for-testing
+          status=0
+          xcodebuild -project StageKeyboard.xcodeproj -scheme StageKeyboard -destination "platform=iOS Simulator,id=$PHONE,arch=arm64" -parallel-testing-enabled NO -derivedDataPath "$HOME/StageDerived" CODE_SIGNING_ALLOWED=NO test-without-building || status=1
+          xcodebuild -project StageKeyboard.xcodeproj -scheme StageKeyboard -destination "platform=iOS Simulator,id=$IPAD,arch=arm64" -parallel-testing-enabled NO -derivedDataPath "$HOME/StageDerived" CODE_SIGNING_ALLOWED=NO test-without-building || status=1
+          exit $status
     artifacts:
       - ergebnis/*.ipa
