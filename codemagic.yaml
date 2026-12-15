@@ -74,6 +74,15 @@ workflows:
         script: |
           cd "$STAGE_ROOT"
           python3 Scripts/check_portable.py --reports "$CM_BUILD_DIR/ergebnis/StagePortable"
+      - name: Virtuelles Audio-Gerät für den Simulator
+        # Die Codemagic-Macs haben keine Soundkarte. Ohne Audio-Gerät bleibt die
+        # Audio-Engine im Simulator beim Start hängen. BlackHole (MIT, kostenlos) hilft.
+        ignore_failure: true
+        script: |
+          brew install --cask blackhole-2ch
+          sudo killall coreaudiod || true
+          sleep 5
+          system_profiler SPAudioDataType | grep -E "BlackHole|Output|Input" | head -10 || true
       - name: Tests iPhone und iPad
         # Neuester iOS-Simulator (wie auf GitHub). Ein Testfehler stoppt die IPA nicht,
         # er bleibt aber im Protokoll sichtbar (rot markierter Schritt).
