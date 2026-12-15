@@ -1,0 +1,141 @@
+name: STAGE · iPhone und iPad (IPA)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apple:
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    timeout-minutes: 23
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify and extract source 0.7
+        run: |
+          python3 - <<'PYTHON'
+          import os, pathlib, hashlib, zipfile
+          import re, json
+          archives = {}
+          for candidate in pathlib.Path(os.environ['GITHUB_WORKSPACE']).glob('STAGE_0_7_Apple_b*.zip'):
+              match = re.fullmatch(r'STAGE_0_7_Apple_b([1-9][0-9]{0,2})_([0-9a-f]{16})[.]zip',candidate.name)
+              if not match: continue
+              version = int(match[1])
+              if version in archives: raise SystemExit('Ambiguous build number')
+              archives[version] = candidate, match[2]
+          if not archives: raise SystemExit('No device build sources')
+          build = max(archives)
+          archive, prefix = archives[build]
+          sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+          if not sha.startswith(prefix): raise SystemExit('Source hash mismatch')
+          print('STAGE 0.7.0 build',build,'SHA256',sha,flush=True)
+          destination = pathlib.Path(os.environ['RUNNER_TEMP']) / 'stage-project'
+          destination.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile(archive) as project:
+              if project.testzip() is not None:
+                  raise SystemExit('Corrupt source ZIP.')
+              for item in project.infolist():
+                  target = (destination / item.filename).resolve()
+                  if not target.is_relative_to(destination.resolve()) or (item.external_attr >> 16) & 0o170000 == 0o120000:
+                      raise SystemExit('Invalid source ZIP path.')
+              project.extractall(destination)
+          if not (destination / 'StageKeyboard/StageKeyboard.xcodeproj/project.pbxproj').is_file():
+              raise SystemExit('Xcode project missing in the source ZIP.')
+          root = destination / 'StageKeyboard'
+          manifest = json.loads((root/'Docs/QUELLDATEIEN_0_7_SHA256.json').read_text())
+          actual = {p.relative_to(root).as_posix():hashlib.sha256(p.read_bytes()).hexdigest()
+                    for p in root.rglob('*') if p.is_file() and p!=root/'Docs/QUELLDATEIEN_0_7_SHA256.json'}
+          if actual != manifest: raise SystemExit('Source manifest mismatch')
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              print('STAGE_ROOT='+str(root),file=f)
+              print('STAGE_BUILD='+str(build),file=f)
+          PYTHON
+      - name: Verify project and Xcode
+        run: |
+          cd "$STAGE_ROOT"
+          xcodebuild -version
+          python3 Scripts/validate_project.py
+      - name: Unsigned device archive
+        run: |
+          cd "$RUNNER_TEMP/stage-project/StageKeyboard"
+          xcodebuild -quiet -project StageKeyboard.xcodeproj -scheme StageKeyboard -configuration Release -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/StageKeyboard.xcarchive" CODE_SIGNING_ALLOWED=NO archive
+      - name: Package unsigned IPA for later personal signing
+        run: |
+          cd "$RUNNER_TEMP/stage-project/StageKeyboard"
+          mkdir -p "$RUNNER_TEMP/StageIPA/Payload"
+          ditto --norsrc --noextattr "$RUNNER_TEMP/StageKeyboard.xcarchive/Products/Applications/StageKeyboard.app" "$RUNNER_TEMP/StageIPA/Payload/StageKeyboard.app"
+          cd "$RUNNER_TEMP/StageIPA"
+          python3 - <<'PY'
+          import pathlib,plistlib,os
+          folder=pathlib.Path('Payload/StageKeyboard.app')
+          app=plistlib.loads((folder/'Info.plist').read_bytes())
+          assert app['CFBundleShortVersionString']=='0.7.0' and app['CFBundleVersion']==os.environ['STAGE_BUILD']
+          assert app['CFBundleIdentifier']=='com.example.StageKeyboard'
+          assert app['CFBundleSupportedPlatforms']==['iPhoneOS'] and app['UIDeviceFamily']==[1,2]
+          for name in ['FeatureCatalog.json','KronosProgramFields.json','YamahaVoiceTemplate.json']:
+              assert (folder/name).read_bytes()==(pathlib.Path(os.environ['STAGE_ROOT'])/'Resources'/name).read_bytes()
+          PY
+          xcrun lipo Payload/StageKeyboard.app/StageKeyboard -verify_arch arm64
+          ditto -c -k --norsrc --noextattr --keepParent Payload "$RUNNER_TEMP/STAGE-0.7.0-Build${STAGE_BUILD}.ipa"
+          shasum -a 256 "$RUNNER_TEMP/STAGE-0.7.0-Build${STAGE_BUILD}.ipa"
+      - name: Xcode and compatible simulators
+        id: simulator
+        run: |
+          cd "$STAGE_ROOT"
+          python3 - <<'PY'
+          import json,subprocess,re,os
+          def command(*args): return subprocess.check_output(args,text=True)
+          simulator = json.loads(command('xcrun','simctl','list','devices','available','--json'))['devices']
+          compatible = command('xcodebuild','-project','StageKeyboard.xcodeproj','-scheme','StageKeyboard','-showdestinations')
+          sdk = command('xcrun','--sdk','iphonesimulator','--show-sdk-version').strip()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as out:
+              for family,key in [('iPhone','id'),('iPad','ipad')]:
+                  records = []
+                  for version,devices in simulator.items():
+                      if '.iOS-' not in version: continue
+                      osver = version.split('.iOS-')[-1].replace('-','.')
+                      for d in devices:
+                          if not d.get('isAvailable') or family not in d['name'] or d['udid'] not in compatible: continue
+                          records.append((osver==sdk, tuple(int(n) for n in re.findall('[0-9]+',osver)),d['name']=='iPhone 14 Pro Max',d['name'],d['udid']))
+                  if not records: raise SystemExit(compatible)
+                  chosen=max(records)
+                  print('Test device',chosen[3],chosen[1])
+                  print(key+'='+chosen[-1],file=out)
+          PY
+      - name: Build app and all tests
+        id: compile
+        run: |
+          cd "$STAGE_ROOT"
+          xcodebuild -quiet -project StageKeyboard.xcodeproj -scheme StageKeyboard -destination 'platform=iOS Simulator,id=${{ steps.simulator.outputs.id }}' -derivedDataPath "$RUNNER_TEMP/StageDerived" CODE_SIGNING_ALLOWED=NO build-for-testing
+      - name: XCTest iPhone
+        id: phone
+        run: |
+          cd "$STAGE_ROOT"
+          xcodebuild -project StageKeyboard.xcodeproj -scheme StageKeyboard -destination 'platform=iOS Simulator,id=${{ steps.simulator.outputs.id }}' -parallel-testing-enabled NO -derivedDataPath "$RUNNER_TEMP/StageDerived" -resultBundlePath "$RUNNER_TEMP/StageTests.xcresult" CODE_SIGNING_ALLOWED=NO test-without-building
+      - name: XCTest iPad
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        run: |
+          cd "$STAGE_ROOT"
+          xcodebuild -project StageKeyboard.xcodeproj -scheme StageKeyboard -destination 'platform=iOS Simulator,id=${{ steps.simulator.outputs.ipad }}' -parallel-testing-enabled NO -derivedDataPath "$RUNNER_TEMP/StageDerived" -resultBundlePath "$RUNNER_TEMP/StageTests-iPad.xcresult" CODE_SIGNING_ALLOWED=NO test-without-building
+      - name: Audio and format regression tests
+        run: |
+          cd "$STAGE_ROOT"
+          python3 Scripts/check_portable.py --reports "$RUNNER_TEMP/StagePortable"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: STAGE-0.7.0-Build${{ env.STAGE_BUILD }}-iPad-iPhone-IPA
+          path: ${{ runner.temp }}/STAGE-0.7.0-Build${{ env.STAGE_BUILD }}.ipa
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: Apple-build-results-not-installable
+          path: |
+            ${{ runner.temp }}/StageTests.xcresult
+            ${{ runner.temp }}/StageTests-iPad.xcresult
+            ${{ runner.temp }}/StagePortable
+          if-no-files-found: warn
+          retention-days: 7
