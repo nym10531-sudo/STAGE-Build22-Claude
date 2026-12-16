@@ -53,7 +53,19 @@ workflows:
       - name: App bauen (ohne Signatur)
         script: |
           cd "$STAGE_ROOT"
-          xcodebuild -quiet -project StageKeyboard.xcodeproj -scheme StageKeyboard -configuration Release -destination 'generic/platform=iOS' -archivePath "$HOME/StageKeyboard.xcarchive" CODE_SIGNING_ALLOWED=NO archive
+          mkdir -p "$CM_BUILD_DIR/ergebnis"
+          set +e
+          xcodebuild -quiet -project StageKeyboard.xcodeproj -scheme StageKeyboard -configuration Release -destination 'generic/platform=iOS' -archivePath "$HOME/StageKeyboard.xcarchive" CODE_SIGNING_ALLOWED=NO archive > "$CM_BUILD_DIR/ergebnis/build.log" 2>&1
+          status=$?
+          set -e
+          grep -v "Failed frontend command" "$CM_BUILD_DIR/ergebnis/build.log" | grep -v "^/Applications/Xcode" | tail -c 20000 || true
+          if [ $status -ne 0 ]; then
+            echo ""
+            echo "================ FEHLER (kurz) ================"
+            grep -E "error:" "$CM_BUILD_DIR/ergebnis/build.log" | sed -E 's#^.*/StageKeyboard/##' | sort -u | head -40
+            echo "==============================================="
+            exit $status
+          fi
       - name: IPA packen
         script: |
           mkdir -p "$HOME/StageIPA/Payload" "$CM_BUILD_DIR/ergebnis"
@@ -117,3 +129,4 @@ workflows:
           exit $status
     artifacts:
       - ergebnis/*.ipa
+      - ergebnis/build.log
