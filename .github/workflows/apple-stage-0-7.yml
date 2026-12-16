@@ -1,14 +1,14 @@
-name: STAGE · iPhone und iPad (IPA)
+name: STAGE · IPA (Ausweich macos-14)
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   apple:
-    runs-on: macos-15
+    runs-on: macos-14
     env:
-      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
-    timeout-minutes: 23
+      DEVELOPER_DIR: /Applications/Xcode_16.2.app/Contents/Developer
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
         with:
