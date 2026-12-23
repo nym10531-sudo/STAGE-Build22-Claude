@@ -58,9 +58,16 @@ jobs:
           xcodebuild -version
           python3 Scripts/validate_project.py
       - name: Unsigned device archive
+        env:
+          STAGE_LICENSE_PROJECT_ID: ${{ secrets.STAGE_FB_PROJECT_ID }}
+          STAGE_LICENSE_API_KEY: ${{ secrets.STAGE_FB_API_KEY }}
         run: |
+          if [ -z "$STAGE_LICENSE_PROJECT_ID" ] || [ -z "$STAGE_LICENSE_API_KEY" ]; then
+            echo "::error::Lizenz-Secrets fehlen: STAGE_FB_PROJECT_ID und STAGE_FB_API_KEY unter Settings > Secrets and variables > Actions anlegen (siehe Docs/LIZENZ_EINRICHTEN.md)."
+            exit 1
+          fi
           cd "$RUNNER_TEMP/stage-project/StageKeyboard"
-          xcodebuild -quiet -project StageKeyboard.xcodeproj -scheme StageKeyboard -configuration Release -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/StageKeyboard.xcarchive" CODE_SIGNING_ALLOWED=NO archive
+          xcodebuild -quiet -project StageKeyboard.xcodeproj -scheme StageKeyboard -configuration Release -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/StageKeyboard.xcarchive" CODE_SIGNING_ALLOWED=NO STAGE_LICENSE_PROJECT_ID="$STAGE_LICENSE_PROJECT_ID" STAGE_LICENSE_API_KEY="$STAGE_LICENSE_API_KEY" archive
       - name: Package unsigned IPA for later personal signing
         run: |
           cd "$RUNNER_TEMP/stage-project/StageKeyboard"
@@ -74,6 +81,7 @@ jobs:
           assert app['CFBundleShortVersionString']=='0.7.0' and app['CFBundleVersion']==os.environ['STAGE_BUILD']
           assert app['CFBundleIdentifier']=='com.example.StageKeyboard'
           assert app['CFBundleSupportedPlatforms']==['iPhoneOS'] and app['UIDeviceFamily']==[1,2]
+          assert app.get('STAGELicenseProjectID') and app.get('STAGELicenseAPIKey') and '$(' not in app['STAGELicenseAPIKey'], 'Lizenz-Schluessel fehlen in der App'
           for name in ['FeatureCatalog.json','KronosProgramFields.json','YamahaVoiceTemplate.json']:
               assert (folder/name).read_bytes()==(pathlib.Path(os.environ['STAGE_ROOT'])/'Resources'/name).read_bytes()
           PY
